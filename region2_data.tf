@@ -44,6 +44,7 @@ locals {
       backend_set_mappings                           = try(entry.backend_set_mappings, [])
       backup_config                                  = try(length(entry.backup_config), 0) == 0 ? null : try(entry.backup_config[0], entry.backup_config)
       backup_location                                = try(length(entry.backup_location), 0) == 0 ? null : try({ bucket = entry.backup_location[0]["bucket"], namespace = entry.backup_location[0]["namespace"] }, entry.backup_location)
+      resource_modifier_mappings                     = try(entry.resource_modifier_mappings, [])
       block_volume_attach_and_mount_operations       = try(length(entry.block_volume_attach_and_mount_operations), 0) == 0 ? null : try(entry.block_volume_attach_and_mount_operations[0], entry.block_volume_attach_and_mount_operations)
       common_destination_key                         = try(length(entry.common_destination_key), 0) == 0 ? null : try(entry.common_destination_key[0], entry.common_destination_key)
       db_system_admin_user_details                   = try(length(entry.db_system_admin_user_details), 0) == 0 ? null : try(entry.db_system_admin_user_details[0], entry.db_system_admin_user_details)
