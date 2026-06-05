@@ -56,6 +56,10 @@ variable "region1_config" {
         bucket    = optional(string, null)
         namespace = optional(string, null)
       }), null)
+      resource_modifier_mappings = optional(list(object({
+        config_map = optional(string, null)
+        namespace  = optional(string, null)
+      })), [])
       block_volume_attach_and_mount_operations = optional(object({
         attachments = optional(list(object({
           block_volume_id                         = optional(string, null)
@@ -216,6 +220,10 @@ variable "region2_config" {
         bucket    = optional(string, null)
         namespace = optional(string, null)
       }), null)
+      resource_modifier_mappings = optional(list(object({
+        config_map = optional(string, null)
+        namespace  = optional(string, null)
+      })), [])
       block_volume_attach_and_mount_operations = optional(object({
         attachments = optional(list(object({
           block_volume_id                         = optional(string, null)

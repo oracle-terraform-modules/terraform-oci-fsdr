@@ -75,6 +75,14 @@ resource "oci_disaster_recovery_dr_protection_group" "dr_protection_group" {
           namespace = members.value["backup_location"]["namespace"]
         }
       }
+      dynamic "resource_modifier_mappings" {
+        for_each = members.value["member_type"] == "OKE_CLUSTER" ? [for resource_modifier_mapping in members.value["resource_modifier_mappings"] :
+        resource_modifier_mapping] : []
+        content {
+          config_map = resource_modifier_mappings.value["config_map"]
+          namespace  = resource_modifier_mappings.value["namespace"]
+        }
+      }
       dynamic "block_volume_attach_and_mount_operations" {
         for_each = (members.value["member_type"] == "COMPUTE_INSTANCE_NON_MOVABLE" &&
           (length(members.value["block_volume_attach_and_mount_operations"]["attachments"]) > 0
