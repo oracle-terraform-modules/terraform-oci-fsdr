@@ -3,12 +3,12 @@
 
 
 output "region1_members" {
-  value       = local.region1_members_after_structure
+  value       = module.dr_protection_group_region1.dr_protection_group.members
   description = "Members of the existing protection group in region1"
 }
 
 output "region2_members" {
-  value       = local.region2_members_after_structure
+  value       = module.dr_protection_group_region2.dr_protection_group.members
   description = "Members of the existing protection group in region2"
 }
 
