@@ -1,0 +1,334 @@
+stacks:
+- name: CREATE
+  count: 1
+  shell: bash
+  shellArg: -c
+  vars:
+  - name: time
+    required: true
+    allowed_regex: regex("^[0-9]+$")
+  - name: primary_drpg_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drprotectiongroup[.]oc1[.][a-z0-9]+[.]ama[a-z0-9]+$")
+  - name: standby_drpg_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drprotectiongroup[.]oc1[.][a-z0-9]+[.]ama[a-z0-9]+$")
+  - name: primary_region
+    required: true
+    allowed_value: ["us-ashburn-1", "us-phoenix-1"]
+  - name: standby_region
+    required: true
+    allowed_value: ["us-ashburn-1", "us-phoenix-1"]
+  cmds:
+  - |
+    #!/bin/bash
+    set -euo pipefail
+    cp config ~/.oci/
+    cp key.pem ~/.oci/oci_api_key.pem
+
+    # ─── Configuration ─────────────────────────────────────────────────────
+    PRIMARY_DRPG_ID="{{.Vars.primary_drpg_id}}"
+    STANDBY_DRPG_ID="{{.Vars.standby_drpg_id}}"
+    PRIMARY_REGION="{{.Vars.primary_region}}"
+    STANDBY_REGION="{{.Vars.standby_region}}"
+
+    POLL_INTERVAL=30
+    DRPG_MAX_WAIT=600
+    PLAN_MAX_WAIT=3600
+    RETRY_INTERVAL=60
+    RETRY_COUNT=3
+
+
+    # ─── Step 1: Wait for Both DRPGs to be ACTIVE (10 min, 30s interval) ──
+    wait_for_drpg_active() {
+      local region=$1
+      local drpg_id=$2
+      local elapsed=0
+
+
+      while (( elapsed < DRPG_MAX_WAIT )); do
+        local state
+        state=$(oci disaster-recovery dr-protection-group get \
+          --region "$region" \
+          --dr-protection-group-id "$drpg_id" \
+          --query "data.\"lifecycle-state\"" \
+          --raw-output 2>/dev/null) || {
+            sleep "$POLL_INTERVAL"
+            (( elapsed += POLL_INTERVAL ))
+            continue
+          }
+
+
+        if [[ "$state" == "ACTIVE" ]]; then
+          return 0
+        fi
+
+        sleep "$POLL_INTERVAL"
+        (( elapsed += POLL_INTERVAL ))
+      done
+    }
+
+    # ─── Step 2: Identify Standby DRPG ────────────────────────────────────
+    get_drpg_role() {
+      local region=$1
+      local drpg_id=$2
+
+
+      local role
+      role=$(oci disaster-recovery dr-protection-group get \
+        --region "$region" \
+        --dr-protection-group-id "$drpg_id" \
+        --query "data.role" \
+        --raw-output 2>/dev/null)
+      echo "$role"
+    }
+
+    # ─── Step 3: Get DR Plans from Standby ────────────────────────────────
+    get_dr_plans_json() {
+      local region=$1
+      local drpg_id=$2
+
+      local raw
+      raw=$(oci disaster-recovery dr-plan list \
+        --region "$region" \
+        --dr-protection-group-id "$drpg_id" \
+        --all \
+        --output json 2>&1)
+      echo "$raw"
+    }
+
+    # ─── Step 4: Refresh a Single Plan in Background ──────────────────────
+    refresh_plan_bg() {
+      local region=$1
+      local dr_plan_id=$2
+      local plan_name=$3
+      local plan_type=$4
+      local attempt=1
+      local max_attempts=$(( RETRY_COUNT + 1 ))
+      local output rc status
+
+      while (( attempt <= max_attempts )); do
+
+        set +e
+        output=$(oci disaster-recovery dr-plan refresh \
+          --region "$region" \
+          --type "$plan_type" \
+          --dr-plan-id "$dr_plan_id" \
+          --wait-for-state SUCCEEDED \
+          --wait-for-state FAILED \
+          --wait-for-state CANCELED \
+          --max-wait-seconds "$PLAN_MAX_WAIT" \
+          --output json 2>&1)
+        rc=$?
+        set -e
+
+
+        status=$(echo "$output" | jq -r '.data.status // empty' 2>/dev/null || true)
+
+        if (( rc == 0 )) && [[ "$status" == "SUCCEEDED" ]]; then
+          return 0
+        fi
+
+        if (( attempt < max_attempts )); then
+          sleep "$RETRY_INTERVAL"
+        else
+          return $(( rc == 0 ? 1 : rc ))
+        fi
+
+        attempt=$(( attempt + 1 ))
+      done
+    }
+
+    # ─── Step 5: Verify a Single Plan in Background ───────────────────────
+    verify_plan_bg() {
+      local region=$1
+      local dr_plan_id=$2
+      local plan_name=$3
+      local plan_type=$4
+      local attempt=1
+      local max_attempts=$(( RETRY_COUNT + 1 ))
+      local output rc status
+
+      while (( attempt <= max_attempts )); do
+
+        set +e
+        output=$(oci disaster-recovery dr-plan verify \
+          --region "$region" \
+          --type "$plan_type" \
+          --dr-plan-id "$dr_plan_id" \
+          --wait-for-state SUCCEEDED \
+          --wait-for-state FAILED \
+          --wait-for-state CANCELED \
+          --max-wait-seconds "$PLAN_MAX_WAIT" \
+          --output json 2>&1)
+        rc=$?
+        set -e
+
+
+        status=$(echo "$output" | jq -r '.data.status // empty' 2>/dev/null || true)
+
+        if (( rc == 0 )) && [[ "$status" == "SUCCEEDED" ]]; then
+          return 0
+        fi
+
+        if (( attempt < max_attempts )); then
+          sleep "$RETRY_INTERVAL"
+        else
+          return $(( rc == 0 ? 1 : rc ))
+        fi
+
+        attempt=$(( attempt + 1 ))
+      done
+    }
+
+    # ─── Wait for All Background Jobs & Collect Results ───────────────────
+    wait_for_all_jobs() {
+      local operation=$1
+      shift
+      local pids=("$@")
+      local failed=0
+
+      for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then
+          failed=$(( failed + 1 ))   
+        fi
+      done
+
+
+      return 0
+    }
+
+    # ═══════════════════════════════════════════════════════════════════════
+    # MAIN
+    # ═══════════════════════════════════════════════════════════════════════
+
+
+    # ── Step 1: Wait for both DRPGs to be ACTIVE ──────────────────────────
+
+    wait_for_drpg_active "$PRIMARY_REGION" "$PRIMARY_DRPG_ID"
+    wait_for_drpg_active "$STANDBY_REGION" "$STANDBY_DRPG_ID"
+
+
+    # ── Step 2: Identify Standby from Role ────────────────────────────────
+
+
+    PRIMARY_ROLE=$(get_drpg_role "$PRIMARY_REGION" "$PRIMARY_DRPG_ID")
+    STANDBY_ROLE=$(get_drpg_role "$STANDBY_REGION" "$STANDBY_DRPG_ID")
+
+
+    if [[ "$STANDBY_ROLE" == "STANDBY" ]]; then
+      ACTIVE_STANDBY_REGION="$STANDBY_REGION"
+      ACTIVE_STANDBY_DRPG="$STANDBY_DRPG_ID"
+    elif [[ "$PRIMARY_ROLE" == "STANDBY" ]]; then
+      ACTIVE_STANDBY_REGION="$PRIMARY_REGION"
+      ACTIVE_STANDBY_DRPG="$PRIMARY_DRPG_ID"
+    else
+      exit 1
+    fi
+
+
+    # ── Step 3: Fetch DR Plans ─────────────────────────────────────────────
+
+
+    plans_json=$(get_dr_plans_json "$ACTIVE_STANDBY_REGION" "$ACTIVE_STANDBY_DRPG")
+
+    total_plans=$(echo "$plans_json" | jq 'if type == "object" and (.data.items? | type == "array") then (.data.items | length) elif type == "object" and (.items? | type == "array") then (.items | length) elif type == "array" then length else 0 end')
+
+    
+
+    # ── Step 4: Parallel Refresh ───────────────────────────────────────────
+    refresh_pids=()
+    refresh_count=0
+    while IFS= read -r plan; do
+      plan_id=$(echo "$plan"        | jq -r '.id')
+      plan_name=$(echo "$plan"      | jq -r '."display-name"')
+      plan_state=$(echo "$plan"     | jq -r '."lifecycle-state"')
+      plan_sub_state=$(echo "$plan" | jq -r '."lifecycle-sub-state"')
+      
+      needs_refresh=false
+      if [[ "$plan_state" == "NEEDS_ATTENTION" && "$plan_sub_state" == "NEEDS_REFRESH" ]]; then
+        needs_refresh=true  
+      fi
+
+      if [[ "$needs_refresh" == true ]]; then
+        refresh_plan_bg "$ACTIVE_STANDBY_REGION" "$plan_id" "$plan_name" DEFAULT &
+        refresh_pids+=($!)
+        refresh_count=$(( refresh_count + 1 ))   # ← FIXED: was (( refresh_count++ ))   
+      fi
+    done < <(echo "$plans_json" | jq -c 'if type == "object" and (.data.items? | type == "array") then .data.items[] elif type == "object" and (.items? | type == "array") then .items[] elif type == "array" then .[] else empty end')
+
+    if (( refresh_count > 0 )); then
+      wait_for_all_jobs "REFRESH" "${refresh_pids[@]}"
+    fi
+
+    # ── Step 5: Re-fetch Plans after Refresh ──────────────────────────────
+ 
+    plans_json=$(get_dr_plans_json "$ACTIVE_STANDBY_REGION" "$ACTIVE_STANDBY_DRPG")
+
+    # ── Step 6: Parallel Verify ────────────────────────────────────────────
+    verify_pids=()
+    verify_count=0
+
+    while IFS= read -r plan; do
+      plan_id=$(echo "$plan"        | jq -r '.id')
+      plan_name=$(echo "$plan"      | jq -r '."display-name"')
+      plan_state=$(echo "$plan"     | jq -r '."lifecycle-state"')
+      plan_sub_state=$(echo "$plan" | jq -r '."lifecycle-sub-state"')
+
+      needs_verify=false
+      if [[ "$plan_state" == "NEEDS_ATTENTION" && "$plan_sub_state" == "NEEDS_VERIFICATION" ]]; then
+        needs_verify=true
+      fi
+
+      if [[ "$needs_verify" == true ]]; then
+        verify_plan_bg "$ACTIVE_STANDBY_REGION" "$plan_id" "$plan_name" DEFAULT &
+        verify_pids+=($!)
+        verify_count=$(( verify_count + 1 ))   # ← FIXED: was (( verify_count++ ))
+      fi
+    done < <(echo "$plans_json" | jq -c 'if type == "object" and (.data.items? | type == "array") then .data.items[] elif type == "object" and (.items? | type == "array") then .items[] elif type == "array" then .[] else empty end')
+
+    if (( verify_count > 0 )); then
+      wait_for_all_jobs "VERIFY" "${verify_pids[@]}"
+    fi
+
+
+    jq -n \
+      --arg id "{{.Vars.primary_drpg_id}}/{{.Vars.standby_drpg_id}}" \
+      '{id: $id}'
+
+- name: READ
+  count: 1
+  vars:
+  - name: primary_drpg_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drprotectiongroup[.]oc1[.][a-z0-9]+[.]ama[a-z0-9]+$")
+  - name: standby_drpg_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drprotectiongroup[.]oc1[.][a-z0-9]+[.]ama[a-z0-9]+$")
+  cmds:
+  - |
+    vars_json='{}'
+    jq -n \
+      --arg id "{{.Vars.primary_drpg_id}}/{{.Vars.standby_drpg_id}}" \
+      --argjson vars "$vars_json" \
+      '{id: $id, }'
+
+- name: DELETE
+  count: 1
+  vars:
+  - name: primary_drpg_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drprotectiongroup[.]oc1[.][a-z0-9]+[.]ama[a-z0-9]+$")
+  - name: standby_drpg_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drprotectiongroup[.]oc1[.][a-z0-9]+[.]ama[a-z0-9]+$")
+  cmds:
+  - |
+
+    jq -n --arg id "{{.Vars.primary_drpg_id}}/{{.Vars.standby_drpg_id}}" '{id: $id, output: {deleted: true}}'
+
+- name: RECREATE_ON
+  count: 1
+  cmds:
+  - |
+    jq -n '["time", "primary_drpg_id", "standby_drpg_id", "primary_region", "standby_region"]'
