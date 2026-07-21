@@ -1,13 +1,39 @@
  # User-defined DR plan groups example
 
-This example shows how to add custom user-defined plan groups to an existing OCI Full Stack Disaster Recovery (FSDR) DR plan by using the local `opsy` provider.
+This example shows how to add user-defined DR plan groups to an existing OCI Full Stack Disaster Recovery (FSDR) DR plan by using the local `opsy` provider.
 
 The main Terraform file is [`opsy.tf`](./opsy.tf). It calls two OPSY stack definitions from [`opsyyamls/`](./opsyyamls/):
 
-- [`refresh_verify_triggers.yaml`](./opsyyamls/refresh_verify_triggers.yaml) refreshes and verifies DR plans when they need attention.
+- [`refresh_verify_triggers.yaml`](./opsyyamls/refresh_verify_triggers.yaml) refreshes and verifies DR plans when their plan sub-state requires it.
 - [`user_defined_plangroups.yaml`](./opsyyamls/user_defined_plangroups.yaml) updates an existing DR plan and inserts user-defined plan groups into the plan group sequence.
 
 > **Important:** The OCIDs in `opsy.tf` are placeholders. Replace every sample OCID, region, bucket, namespace, instance ID, function ID, and DR plan ID with values from your tenancy before running Terraform.
+
+## Workflow overview
+
+At a high level, this example prepares the existing DR plan first, then updates only the user-defined DR plan groups that you configure:
+
+```text
+Terraform apply
+      |
+      v
+refresh_verify_triggers OPSY stack
+      |
+      |-- wait for both DR protection groups (DRPGs) to become ACTIVE
+      |-- find the standby DRPG, where FSDR manages DR plans
+      |-- refresh DR plans with NEEDS_REFRESH
+      |-- verify DR plans with NEEDS_VERIFICATION
+      v
+user_defined_plangroups OPSY stack
+      |
+      |-- read the target DR plan
+      |-- remove matching user-defined DR plan groups from the in-memory plan model
+      |-- insert the configured user-defined DR plan groups at the requested positions
+      |-- update the DR plan through the OCI CLI
+      |-- read the DR plan again and verify the result
+```
+
+The refresh and verify step is required because FSDR can block DR plan updates when a plan is out of date or has not been verified after changes to the associated DRPG members. Running this preparation step first helps ensure that the target DR plan is current, verified, and ready to accept user-defined DR plan group updates.
 
 ## What this example does
 
@@ -20,10 +46,10 @@ The example performs two high-level operations:
    - Refreshes plans whose sub-state is `NEEDS_REFRESH`.
    - Verifies plans whose sub-state is `NEEDS_VERIFICATION`.
 
-2. **Add user-defined plan groups to a DR plan**
+2. **Add user-defined DR plan groups to a DR plan**
    - Reads an existing DR plan by `plan_id`.
-   - Builds custom plan groups from the `user_defined_groups` JSON payload.
-   - Inserts each custom group after a configured existing group using `plan_group_order`.
+   - Builds user-defined DR plan groups from the `user_defined_groups` JSON payload.
+   - Inserts each user-defined DR plan group after a configured existing DR plan group using `plan_group_order`.
    - Updates the DR plan through the OCI CLI.
    - Reads the plan again and verifies that the configured user-defined groups were added.
 
@@ -67,7 +93,9 @@ resource "opsy_seristack" "refresh_verify_triggers" {
 }
 ```
 
-This resource runs the `refresh_verify_triggers` OPSY stack. It is used as a preparation step before modifying plan groups.
+This resource runs the `refresh_verify_triggers` OPSY stack. It is used as a preparation step before modifying DR plan groups.
+
+FSDR DR plans can enter sub-states such as `NEEDS_REFRESH` or `NEEDS_VERIFICATION` when the DRPG topology, members, or plan metadata change. Updating a DR plan while it is in one of these sub-states can fail or apply changes to stale plan data. This helper stack refreshes and verifies the available DR plans first so the subsequent user-defined DR plan group update starts from the latest valid plan structure.
 
 Update these values:
 
@@ -96,7 +124,7 @@ resource "opsy_seristack" "user_defined_plangroups" {
 }
 ```
 
-This resource updates the specified DR plan. It depends on `refresh_verify_triggers`, so Terraform refreshes/verifies DR plans before trying to insert custom groups.
+This resource updates the specified DR plan. It depends on `refresh_verify_triggers`, so Terraform refreshes and verifies DR plans before trying to insert user-defined DR plan groups.
 
 Update these values:
 
@@ -104,18 +132,18 @@ Update these values:
 | --- | --- |
 | `plan_id` | OCID of the DR plan to update. FSDR plans are managed in the standby DRPG. |
 | `region` | Region where the DR plan exists. |
-| `user_defined_groups` | JSON array describing the custom plan groups and their steps. |
-| `plan_group_order` | JSON array that tells the script where to insert each custom group. |
+| `user_defined_groups` | JSON array describing the user-defined DR plan groups and their steps. |
+| `plan_group_order` | JSON array that tells the script where to insert each user-defined DR plan group. |
 
 ## User-defined groups configured in this example
 
-The example defines three user-defined plan groups. Each group has one custom step.
+The example defines three user-defined DR plan groups. Each group has one user-defined step.
 
 ### Group 1: Run a local script command on an instance
 
 ```hcl
 {
-  "display-name" = "Primary region compute - instance"
+  "display-name" = "Import application secrets on primary compute"
   steps = [
     {
       "display-name" = "Import Secrets to Vaults in INT IAD"
@@ -137,16 +165,16 @@ The example defines three user-defined plan groups. Each group has one custom st
 }
 ```
 
-This group adds a `RUN_LOCAL_SCRIPT` step. The command runs directly on the specified compute instance as the `opc` user. In the sample, the command is `/bin/date`; replace it with your real operational script or command.
+This user-defined DR plan group adds a `RUN_LOCAL_SCRIPT` step. The command runs directly on the specified compute instance as the `opc` user. In the sample, the command is `/bin/date`; replace it with your real operational script or command.
 
 ### Group 2: Run a script stored in Object Storage
 
 ```hcl
 {
-  "display-name" = "OSS-NEW"
+  "display-name" = "Run Object Storage recovery script"
   steps = [
     {
-      "display-name" = "test"
+      "display-name" = "Execute application recovery script"
       "error-mode"   = "STOP_ON_ERROR"
       "is-enabled"   = true
       "member-id"    = "ocid1.instance.oc1.iad."
@@ -170,7 +198,7 @@ This group adds a `RUN_LOCAL_SCRIPT` step. The command runs directly on the spec
 }
 ```
 
-This group adds a `RUN_OBJECTSTORE_SCRIPT` step. FSDR retrieves a script object from OCI Object Storage and runs it on the target compute instance.
+This user-defined DR plan group adds a `RUN_OBJECTSTORE_SCRIPT` step. FSDR retrieves a script object from OCI Object Storage and runs it on the target compute instance.
 
 Update the Object Storage fields:
 
@@ -182,10 +210,10 @@ Update the Object Storage fields:
 
 ```hcl
 {
-  "display-name" = "Function-New"
+  "display-name" = "Invoke regional validation function"
   steps = [
     {
-      "display-name"      = "test"
+      "display-name"      = "Validate application health"
       "error-mode"        = "STOP_ON_ERROR"
       "is-enabled"        = true
       "member-id"         = "ocid1.fnfunc.oc1.iad."
@@ -204,24 +232,24 @@ Update the Object Storage fields:
 }
 ```
 
-This group adds an `INVOKE_FUNCTION` step. FSDR invokes the configured OCI Function and sends the provided `request-body`.
+This user-defined DR plan group adds an `INVOKE_FUNCTION` step. FSDR invokes the configured OCI Function and sends the provided `request-body`.
 
 ## Plan group ordering
 
-The `plan_group_order` variable controls where each user-defined group is inserted in the existing DR plan.
+The `plan_group_order` variable controls where each user-defined DR plan group is inserted in the existing DR plan.
 
 ```hcl
 plan_group_order = jsonencode([
   {
-    group_name   = "Primary region compute - instance"
+    group_name   = "Import application secrets on primary compute"
     insert_after = "Autonomous Databases - Switchover"
   },
   {
-    group_name   = "OSS-NEW"
+    group_name   = "Run Object Storage recovery script"
     insert_after = "OSS"
   },
   {
-    group_name   = "Function-New"
+    group_name   = "Invoke regional validation function"
     insert_after = "Function"
   }
 ])
@@ -229,10 +257,12 @@ plan_group_order = jsonencode([
 
 Each entry contains:
 
-- `group_name`: the `display-name` of a group from `user_defined_groups`.
-- `insert_after`: the display name of an existing plan group after which the custom group should be inserted.
+- `group_name`: the `display-name` of a user-defined DR plan group from `user_defined_groups`.
+- `insert_after`: the display name of an existing DR plan group after which the user-defined DR plan group should be inserted.
 
 If `insert_after` is not found in the current DR plan, the OPSY script keeps the existing plan group sequence unchanged for that item. For best results, confirm the existing group names in the OCI Console or by using the OCI CLI before applying.
+
+The operation is designed to be idempotent. Before inserting a configured user-defined DR plan group, the script removes any existing DR plan group with the same `display-name` from the in-memory plan group list. It then inserts the desired version at the configured location. This prevents duplicate groups when Terraform is applied multiple times and allows a changed group definition or order to replace the previous matching group cleanly.
 
 ## How `user_defined_plangroups.yaml` works
 
@@ -251,8 +281,8 @@ During create, the script:
    ```
 
 4. Verifies the DR plan is `ACTIVE`.
-5. Removes any existing plan groups with the same names as the configured user-defined groups.
-6. Inserts each configured group after the requested existing group.
+5. Removes any existing DR plan groups with the same names as the configured user-defined DR plan groups from the in-memory plan model. This idempotency step prevents duplicate groups on repeated applies and ensures the latest configured group definition is used.
+6. Inserts each configured user-defined DR plan group after the requested existing DR plan group.
 7. Updates the DR plan using:
 
    ```bash
@@ -263,19 +293,19 @@ During create, the script:
      --force
    ```
 
-8. Reads the plan again and verifies that the expected user-defined groups are present.
+8. Reads the plan again and verifies that the expected user-defined DR plan groups are present.
 
 ### READ
 
-During read, the script compares the actual user-defined groups and their order in OCI against the Terraform configuration. If they differ, it returns updated values so Terraform can detect drift.
+During read, the script compares the actual user-defined DR plan groups and their order in OCI against the Terraform configuration. If they differ, it returns updated values so Terraform can detect drift.
 
 ### UPDATE
 
-During update, the script merges desired custom groups and steps with any existing matching groups in the DR plan, then reapplies the configured ordering.
+During update, the script merges desired user-defined DR plan groups and steps with any existing matching groups in the DR plan, then reapplies the configured ordering.
 
 ### DELETE
 
-During delete, the script removes only the user-defined groups listed in `user_defined_groups`. It does not delete the DR plan itself.
+During delete, the script removes only the user-defined DR plan groups listed in `user_defined_groups`. It does not delete the DR plan itself.
 
 ## Prerequisites
 
@@ -305,7 +335,7 @@ Before running this example, ensure that:
 
 2. Adjust `user_defined_groups` to match your required DR operations.
 
-3. Adjust `plan_group_order` so each custom group is inserted after the correct existing DR plan group.
+3. Adjust `plan_group_order` so each user-defined DR plan group is inserted after the correct existing DR plan group.
 
 4. Initialize Terraform:
 
@@ -326,20 +356,43 @@ Before running this example, ensure that:
    terraform apply
    ```
 
+### Expected result after `terraform apply`
+
+After a successful apply:
+
+- Terraform completes both OPSY resources without errors.
+- The `refresh_verify_triggers` resource has refreshed and verified any DR plans that required attention.
+- The target DR plan remains in the standby DRPG region and includes the configured user-defined DR plan groups:
+  - `Import application secrets on primary compute`
+  - `Run Object Storage recovery script`
+  - `Invoke regional validation function`
+- Each user-defined DR plan group appears after the existing DR plan group configured in `plan_group_order`, provided that the `insert_after` group was found.
+- The `user_defined_plangroups` Terraform output returns the updated DR plan data from the OPSY resource.
+
 7. Verify the updated DR plan in the OCI Console or with the OCI CLI.
 
 ## Output
 
-The example exposes the updated user-defined plan group result:
+The example exposes the updated user-defined DR plan group result:
 
 ```hcl
 output "user_defined_plangroups" {
   value       = jsondecode(opsy_seristack.user_defined_plangroups.output)
-  description = "User defined plan groups"
+  description = "User-defined DR plan groups"
 }
 ```
 
 After a successful apply, this output contains the DR plan data returned by the OPSY resource.
+
+## Limitations
+
+This example focuses only on inserting, updating, verifying, and deleting user-defined DR plan groups in an existing FSDR DR plan. It does not:
+
+- Create DR protection groups, DR plans, compute instances, Object Storage buckets, functions, or IAM policies.
+- Validate the business logic inside your local scripts, Object Storage scripts, or OCI Functions.
+- Run a switchover, failover, or full DR drill.
+- Automatically discover the correct `insert_after` group names for your environment.
+- Replace production change management, approval, backup, or rollback procedures.
 
 ## Notes and cautions
 

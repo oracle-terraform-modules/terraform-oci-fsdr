@@ -25,7 +25,7 @@ resource "opsy_seristack" "user_defined_plangroups" {
 
     user_defined_groups = jsonencode([
       {
-        "display-name" = "Primary region compute - instance"
+        "display-name" = "Import application secrets on primary compute"
         steps = [
           {
             "display-name" = "Import Secrets to Vaults in INT IAD"
@@ -45,10 +45,10 @@ resource "opsy_seristack" "user_defined_plangroups" {
         ]
         type = "USER_DEFINED"
       },{
-        "display-name" = "OSS-NEW"
+        "display-name" = "Run Object Storage recovery script"
         "steps" = [
           {
-            "display-name" = "test"
+            "display-name" = "Execute application recovery script"
             "error-mode" = "STOP_ON_ERROR"
             "is-enabled" = true
             "member-id" = "ocid1.instance.oc1.iad."
@@ -70,10 +70,10 @@ resource "opsy_seristack" "user_defined_plangroups" {
         ]
         "type" = "USER_DEFINED"
       },{
-        "display-name" = "Function-New"
+        "display-name" = "Invoke regional validation function"
         "steps" = [
           {
-            "display-name" = "test"
+            "display-name" = "Validate application health"
             "error-mode" = "STOP_ON_ERROR"
             "is-enabled" = true
             "member-id" = "ocid1.fnfunc.oc1.iad."
@@ -94,13 +94,13 @@ resource "opsy_seristack" "user_defined_plangroups" {
 
     plan_group_order = jsonencode([
       {
-        group_name   = "Primary region compute - instance"
+        group_name   = "Import application secrets on primary compute"
         insert_after = "Autonomous Databases - Switchover"
       },      {
-        group_name   = "OSS-NEW"
+        group_name   = "Run Object Storage recovery script"
         insert_after = "OSS"
       },      {
-        group_name   = "Function-New"
+        group_name   = "Invoke regional validation function"
         insert_after = "Function"
       }
     ])
@@ -108,5 +108,5 @@ resource "opsy_seristack" "user_defined_plangroups" {
 }
 output "user_defined_plangroups" {
   value       = jsondecode(opsy_seristack.user_defined_plangroups.output)
-  description = "User defined plan groups"
+  description = "User-defined DR plan groups"
 }
