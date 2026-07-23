@@ -1,0 +1,643 @@
+stacks:
+- name: CREATE
+  count: 1
+  shell: bash
+  shellArg: -c
+  vars:
+  - name: plan_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drplan[.]oc1[.][a-z0-9]+[.][a-z0-9]+$")
+  - name: region
+    required: true
+    allowed_value: ["us-ashburn-1", "us-phoenix-1"]
+  - name: user_defined_groups
+    required: true
+    allowed_regex: regex("^[[][{].*[}][]]$")
+  - name: plan_group_order
+    required: true
+    allowed_regex: regex("^[[][{].*(\"group_name\".*\"insert_after\"|\"insert_after\".*\"group_name\").*[}][]]$")
+  cmds:
+  - |
+    set -euo pipefail
+
+    cp config ~/.oci/
+    cp key.pem ~/.oci/oci_api_key.pem
+
+    PLAN_ID="{{.Vars.plan_id}}"
+    REGION="{{.Vars.region}}"
+    PLAN_FILE="${PLAN_ID}.json"
+    TMP_FILE="${PLAN_FILE}.tmp"
+    USER_DEFINED_PLANS_FILE="user_defined_plans${PLAN_ID}.json"
+    PLAN_ORDER_FILE="plan_order${PLAN_ID}.json"
+    PLAN_GROUPS_FILE="plan_groups${PLAN_ID}.json"
+    UPDATED_PLAN_FILE="updated_${PLAN_ID}.json"
+    EXPECTED_PLAN_NAMES_FILE="expected_user_defined_plan_names${PLAN_ID}.json"
+    UPDATE_STDERR_FILE="update_stderr${PLAN_ID}.log"
+
+    printf '%s\n' '{{.Vars.user_defined_groups}}' | jq . > "${USER_DEFINED_PLANS_FILE}"
+    printf '%s\n' '{{.Vars.plan_group_order}}' | jq . > "${PLAN_ORDER_FILE}"
+
+    rm -f "${PLAN_FILE}"
+    oci disaster-recovery dr-plan get --dr-plan-id "${PLAN_ID}" --region "${REGION}" > "${PLAN_FILE}"
+
+    plan_state=$(jq -r '.data."lifecycle-state" // empty' "${PLAN_FILE}")
+    if [ "${plan_state}" != "ACTIVE" ]; then
+      echo "DR plan ${PLAN_ID} lifecycle-state is in ${plan_state} ; CREATE is allowed only when lifecycle-state is ACTIVE." >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_ORDER_FILE}" "${PLAN_FILE}"
+      exit 1
+    fi
+
+    jq \
+      --slurpfile user_defined_plans "${USER_DEFINED_PLANS_FILE}" \
+      --slurpfile plan_order "${PLAN_ORDER_FILE}" \
+      '
+        def insert_after_or_keep($groups; $insert_after; $group):
+          ($group."display-name") as $group_name
+          | ($groups | map(."display-name")) as $group_names
+          | if ($group_names | index($insert_after)) == null then
+              $groups
+            else
+              ($groups | map(select(."display-name" != $group_name))) as $groups_without_target
+              | ($groups_without_target | map(."display-name") | index($insert_after)) as $idx
+              | if $idx == null then
+                  $groups
+                else
+                  $groups_without_target[0:$idx + 1] + [$group] + $groups_without_target[$idx + 1:]
+                end
+            end;
+
+        ($user_defined_plans[0]) as $plans
+        | ($plan_order[0]) as $orders
+        | ($plans | map(."display-name")) as $configured_plan_names
+        | .data."plan-groups" |= map(
+            select(."display-name" as $group_name | ($configured_plan_names | index($group_name) | not))
+          )
+        | reduce $orders[] as $order (
+            .;
+            ($plans | map(select(."display-name" == $order.group_name)) | .[0]) as $plan
+            | if $plan == null then
+                .
+              else
+                .data."plan-groups" = insert_after_or_keep(.data."plan-groups"; $order.insert_after; $plan)
+              end
+          )
+      ' "${PLAN_FILE}" > "${TMP_FILE}"
+
+    mv "${TMP_FILE}" "${PLAN_FILE}"
+
+    jq '.data."plan-groups"' "${PLAN_FILE}" > "${PLAN_GROUPS_FILE}"
+    jq \
+      --slurpfile plan_order "${PLAN_ORDER_FILE}" \
+      '
+        [.data."plan-groups"[]."display-name"] as $group_names
+        | [$plan_order[0][] as $order | select($group_names | index($order.group_name)) | $order.group_name]
+      ' "${PLAN_FILE}" > "${EXPECTED_PLAN_NAMES_FILE}"
+
+    cmd=(
+      oci disaster-recovery dr-plan update
+      --dr-plan-id "${PLAN_ID}"
+      --region "${REGION}"
+      --plan-groups "file://${PLAN_GROUPS_FILE}"
+      --force
+      --wait-for-state SUCCEEDED
+      --wait-for-state FAILED
+      --wait-for-state CANCELED
+      --max-wait-seconds 1200
+      --output json
+    )
+
+    set +e
+    updated_json="$(${cmd[@]} 2>"${UPDATE_STDERR_FILE}")"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      cat "${UPDATE_STDERR_FILE}" >&2
+      echo "$updated_json" >&2
+      exit $rc
+    fi
+
+    if ! echo "$updated_json" | jq empty >/dev/null 2>&1; then
+      cat "${UPDATE_STDERR_FILE}" >&2
+      echo "$updated_json" >&2
+      exit 1
+    fi
+
+    update_status=$(echo "$updated_json" | jq -r '.data.status // .data."lifecycle-state" // empty')
+    if [ "${update_status}" = "FAILED" ] || [ "${update_status}" = "CANCELED" ]; then
+      echo "$updated_json" >&2
+      exit 1
+    fi
+
+    set +e
+    read_json="$(oci disaster-recovery dr-plan get --dr-plan-id "${PLAN_ID}" --region "${REGION}" --output json 2>&1)"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      echo "$read_json" >&2
+      exit $rc
+    fi
+
+    if ! echo "$read_json" | jq empty >/dev/null 2>&1; then
+      echo "$read_json" >&2
+      exit 1
+    fi
+
+    printf '%s\n' "$read_json" > "${UPDATED_PLAN_FILE}"
+
+    missing_plan_names=$(jq -r \
+      --slurpfile expected_plan_names "${EXPECTED_PLAN_NAMES_FILE}" \
+      '
+        [.data."plan-groups"[]."display-name"] as $actual_names
+        | $expected_plan_names[0][]
+        | select($actual_names | index(.) | not)
+      ' "${UPDATED_PLAN_FILE}")
+
+    if [ -n "${missing_plan_names}" ]; then
+      echo "DR plan update verification failed. Missing user-defined plan group(s):" >&2
+      echo "${missing_plan_names}" >&2
+      exit 1
+    fi
+
+
+    jq -n \
+      --arg id "${PLAN_ID}" \
+      --argjson read_result "$read_json" \
+      --slurpfile verified_plan_names "${EXPECTED_PLAN_NAMES_FILE}" \
+      '{id: $id, output: $read_result.data}'
+
+    rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_ORDER_FILE}" "${PLAN_GROUPS_FILE}" "${UPDATED_PLAN_FILE}" "${EXPECTED_PLAN_NAMES_FILE}" "${UPDATE_STDERR_FILE}" "${PLAN_FILE}"
+
+- name: READ
+  count: 1
+  vars:
+  - name: id
+    required: true
+  - name: plan_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drplan[.]oc1[.][a-z0-9]+[.][a-z0-9]+$")
+  - name: region
+    required: true
+    allowed_value: ["us-ashburn-1", "us-phoenix-1"]
+  - name: user_defined_groups
+    required: true
+    allowed_regex: regex("^[[][{].*[}][]]$")
+  - name: plan_group_order
+    required: true
+    allowed_regex: regex("^[[][{].*(\"group_name\".*\"insert_after\"|\"insert_after\".*\"group_name\").*[}][]]$")
+  cmds:
+  - |
+    set -euo pipefail
+
+    cp config ~/.oci/
+    cp key.pem ~/.oci/oci_api_key.pem
+
+    ID="{{.Vars.id}}"
+    REGION="{{.Vars.region}}"
+    USER_DEFINED_PLANS_FILE="read_user_defined_plans${ID}.json"
+    PLAN_GROUP_ORDER_FILE="read_plan_group_order${ID}.json"
+
+    printf '%s\n' '{{.Vars.user_defined_groups}}' | jq . > "${USER_DEFINED_PLANS_FILE}"
+    printf '%s\n' '{{.Vars.plan_group_order}}' | jq . > "${PLAN_GROUP_ORDER_FILE}"
+
+    set +e
+    cmd=(oci disaster-recovery dr-plan get --dr-plan-id "${ID}" --region "${REGION}" --output json)
+    read_json="$(${cmd[@]} 2>&1)"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      if echo "$read_json" | grep -qi "NotAuthorizedOrNotFound\|404\|Not Found"; then
+        jq -n '{not_found: true}'
+        rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_GROUP_ORDER_FILE}"
+        exit 0
+      fi
+      echo "$read_json" >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_GROUP_ORDER_FILE}"
+      exit $rc
+    fi
+
+    if ! echo "$read_json" | jq empty >/dev/null 2>&1; then
+      echo "$read_json" >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_GROUP_ORDER_FILE}"
+      exit 1
+    fi
+
+    vars_json='{}'
+
+    actual_user_defined_groups_json="$(printf '%s' "$read_json" | jq -cS \
+      --slurpfile user_defined_plans "${USER_DEFINED_PLANS_FILE}" \
+      '
+        ($user_defined_plans[0] | map(."display-name")) as $configured_names
+        | [.data."plan-groups"[]?
+            | select(."display-name" as $name | $configured_names | index($name))
+            | del(.id, ."is-pause-enabled", ."refresh-status")
+            | .steps = ((.steps // []) | map(del(.id, ."group-id", ."refresh-status", ."type-display-name")))
+          ]
+      ')"
+    desired_user_defined_groups_json="$(jq -cS '.' "${USER_DEFINED_PLANS_FILE}")"
+    if [ "$actual_user_defined_groups_json" != "$desired_user_defined_groups_json" ]; then
+      vars_json="$(printf '%s' "$vars_json" | jq -c --arg v "$actual_user_defined_groups_json" '. + {user_defined_groups: $v}')"
+    fi
+
+    actual_plan_group_order_json="$(printf '%s' "$read_json" | jq -cS \
+      --slurpfile user_defined_plans "${USER_DEFINED_PLANS_FILE}" \
+      '
+        ($user_defined_plans[0] | map(."display-name")) as $configured_names
+        | (.data."plan-groups" // []) as $groups
+        | [range(0; $groups | length) as $idx
+            | $groups[$idx] as $group
+            | select($configured_names | index($group."display-name"))
+            | {
+                group_name: $group."display-name",
+                insert_after: (if $idx == 0 then null else $groups[$idx - 1]."display-name" end)
+              }
+          ]
+      ')"
+    desired_plan_group_order_json="$(jq -cS '.' "${PLAN_GROUP_ORDER_FILE}")"
+    if [ "$actual_plan_group_order_json" != "$desired_plan_group_order_json" ]; then
+      vars_json="$(printf '%s' "$vars_json" | jq -c --arg v "$actual_plan_group_order_json" '. + {plan_group_order: $v}')"
+    fi
+    plan_state=$(echo "$read_json" | jq -r '.data."lifecycle-state" // empty')
+    if [ "${plan_state}" != "ACTIVE" ]; then
+      vars_json='{}'
+    fi
+
+    jq -n \
+      --argjson read_result "$read_json" \
+      --argjson vars "$vars_json" \
+      --slurpfile user_defined_plans "${USER_DEFINED_PLANS_FILE}" \
+      '
+        ($user_defined_plans[0] | map(."display-name")) as $configured_names
+        | ($read_result.data."plan-groups" // []) as $groups
+        | {
+            vars: $vars,
+            output: $read_result.data
+          }
+      '
+
+    rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_GROUP_ORDER_FILE}"
+
+- name: UPDATE
+  count: 1
+  vars:
+  - name: id
+    required: true
+  - name: plan_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drplan[.]oc1[.][a-z0-9]+[.][a-z0-9]+$")
+  - name: region
+    required: true
+    allowed_value: ["us-ashburn-1", "us-phoenix-1"]
+  - name: user_defined_groups
+    required: true
+    allowed_regex: regex("^[[][{].*[}][]]$")
+  - name: plan_group_order
+    required: true
+    allowed_regex: regex("^[[][{].*(\"group_name\".*\"insert_after\"|\"insert_after\".*\"group_name\").*[}][]]$")
+  cmds:
+  - |
+    set -euo pipefail
+
+    cp config ~/.oci/
+    cp key.pem ~/.oci/oci_api_key.pem
+
+    ID="{{.Vars.id}}"
+    REGION="{{.Vars.region}}"
+    PLAN_FILE="update_${ID}.json"
+    TMP_FILE="${PLAN_FILE}.tmp"
+    USER_DEFINED_PLANS_FILE="update_user_defined_plans${ID}.json"
+    PLAN_ORDER_FILE="update_plan_order${ID}.json"
+    PLAN_GROUPS_FILE="update_plan_groups${ID}.json"
+    UPDATED_PLAN_FILE="update_verified_${ID}.json"
+    EXPECTED_PLAN_NAMES_FILE="update_expected_user_defined_plan_names${ID}.json"
+    UPDATE_STDERR_FILE="update_stderr${ID}.log"
+
+    printf '%s\n' '{{.Vars.user_defined_groups}}' | jq . > "${USER_DEFINED_PLANS_FILE}"
+    printf '%s\n' '{{.Vars.plan_group_order}}' | jq . > "${PLAN_ORDER_FILE}"
+
+    set +e
+    current_json="$(oci disaster-recovery dr-plan get --dr-plan-id "${ID}" --region "${REGION}" --output json 2>&1)"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      echo "$current_json" >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_ORDER_FILE}"
+      exit $rc
+    fi
+
+    if ! echo "$current_json" | jq empty >/dev/null 2>&1; then
+      echo "$current_json" >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_ORDER_FILE}"
+      exit 1
+    fi
+    skip_update="false"
+
+    plan_state=$(echo "$current_json" | jq -r '.data."lifecycle-state" // empty')
+    if [ "${plan_state}" != "ACTIVE" ]; then
+      skip_update="true"
+    fi
+
+    printf '%s\n' "$current_json" > "${PLAN_FILE}"
+
+    jq \
+      --slurpfile user_defined_plans "${USER_DEFINED_PLANS_FILE}" \
+      --slurpfile plan_order "${PLAN_ORDER_FILE}" \
+      '
+        def merge_steps($existing_steps; $desired_steps):
+          reduce (($desired_steps // [])[]) as $desired_step (
+            ($existing_steps // []);
+            ($desired_step."display-name") as $step_name
+            | (map(."display-name") | index($step_name)) as $idx
+            | if $idx == null then
+                . + [$desired_step]
+              else
+                .[0:$idx] + [ .[$idx] * $desired_step ] + .[$idx + 1:]
+              end
+          );
+
+        def merge_group($groups; $desired_group):
+          ($desired_group."display-name") as $group_name
+          | ($groups | map(."display-name") | index($group_name)) as $idx
+          | if $idx == null then
+              $desired_group
+            else
+              ($groups[$idx]) as $existing_group
+              | ($existing_group * $desired_group)
+              | .steps = merge_steps($existing_group.steps; $desired_group.steps)
+            end;
+
+        def insert_after_or_keep($groups; $insert_after; $group):
+          ($group."display-name") as $group_name
+          | ($groups | map(."display-name")) as $group_names
+          | if ($group_names | index($insert_after)) == null then
+              ($group_names | index($group_name)) as $existing_idx
+              | if $existing_idx == null then
+                  $groups
+                else
+                  $groups[0:$existing_idx] + [$group] + $groups[$existing_idx + 1:]
+                end
+            else
+              ($groups | map(select(."display-name" != $group_name))) as $groups_without_target
+              | ($groups_without_target | map(."display-name") | index($insert_after)) as $idx
+              | if $idx == null then
+                  $groups
+                else
+                  $groups_without_target[0:$idx + 1] + [$group] + $groups_without_target[$idx + 1:]
+                end
+            end;
+
+        ($user_defined_plans[0]) as $plans
+        | ($plan_order[0]) as $orders
+        | ($plans | map(."display-name")) as $configured_plan_names
+        | ($orders | map(.group_name)) as $ordered_group_names
+        | .data."plan-groups" |= map(
+            select(."display-name" as $group_name | (($configured_plan_names | index($group_name) | not) or ($ordered_group_names | index($group_name))))
+          )
+        | reduce $orders[] as $order (
+            .;
+            ($plans | map(select(."display-name" == $order.group_name)) | .[0]) as $plan
+            | if $plan == null then
+                .
+              else
+                (merge_group(.data."plan-groups"; $plan)) as $merged_plan
+                | .data."plan-groups" = insert_after_or_keep(.data."plan-groups"; $order.insert_after; $merged_plan)
+              end
+          )
+      ' "${PLAN_FILE}" > "${TMP_FILE}"
+
+    mv "${TMP_FILE}" "${PLAN_FILE}"
+    jq '.data."plan-groups"' "${PLAN_FILE}" > "${PLAN_GROUPS_FILE}"
+    jq \
+      --slurpfile plan_order "${PLAN_ORDER_FILE}" \
+      '
+        [.data."plan-groups"[]."display-name"] as $group_names
+        | [$plan_order[0][] as $order | select($group_names | index($order.group_name)) | $order.group_name]
+      ' "${PLAN_FILE}" > "${EXPECTED_PLAN_NAMES_FILE}"
+
+    if [ "${skip_update}" != "true" ];then
+      cmd=(
+        oci disaster-recovery dr-plan update
+        --dr-plan-id "${ID}"
+        --region "${REGION}"
+        --plan-groups "file://${PLAN_GROUPS_FILE}"
+        --force
+        --wait-for-state SUCCEEDED
+        --wait-for-state FAILED
+        --wait-for-state CANCELED
+        --max-wait-seconds 1200
+        --output json
+      )
+    else
+      cmd=(
+        oci disaster-recovery dr-plan get
+        --dr-plan-id "${ID}"
+        --region "${REGION}"
+        --output json
+      )      
+    fi
+
+    set +e
+    updated_json="$(${cmd[@]} 2>"${UPDATE_STDERR_FILE}")"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      cat "${UPDATE_STDERR_FILE}" >&2
+      echo "$updated_json" >&2
+      exit $rc
+    fi
+
+    if ! echo "$updated_json" | jq empty >/dev/null 2>&1; then
+      cat "${UPDATE_STDERR_FILE}" >&2
+      echo "$updated_json" >&2
+      exit 1
+    fi
+
+    update_status=$(echo "$updated_json" | jq -r '.data.status // .data."lifecycle-state" // empty')
+    if [ "${update_status}" = "FAILED" ] || [ "${update_status}" = "CANCELED" ]; then
+      echo "$updated_json" >&2
+      exit 1
+    fi
+
+    set +e
+    read_json="$(oci disaster-recovery dr-plan get --dr-plan-id "${ID}" --region "${REGION}" --output json 2>&1)"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      echo "$read_json" >&2
+      exit $rc
+    fi
+
+    if ! echo "$read_json" | jq empty >/dev/null 2>&1; then
+      echo "$read_json" >&2
+      exit 1
+    fi
+
+    printf '%s\n' "$read_json" > "${UPDATED_PLAN_FILE}"
+
+    missing_plan_names=$(jq -r \
+      --slurpfile expected_plan_names "${EXPECTED_PLAN_NAMES_FILE}" \
+      '
+        [.data."plan-groups"[]."display-name"] as $actual_names
+        | $expected_plan_names[0][]
+        | select($actual_names | index(.) | not)
+      ' "${UPDATED_PLAN_FILE}")
+
+    if [ -n "${missing_plan_names}" ]; then
+      echo "DR plan update verification failed. Missing user-defined plan group(s):" >&2
+      echo "${missing_plan_names}" >&2
+      exit 1
+    fi
+
+    jq -n \
+      --argjson update_result "$updated_json" \
+      --argjson read_result "$read_json" \
+      --slurpfile verified_plan_names "${EXPECTED_PLAN_NAMES_FILE}" \
+      '{output: $read_result.data}'
+
+    rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_ORDER_FILE}" "${PLAN_GROUPS_FILE}" "${UPDATED_PLAN_FILE}" "${EXPECTED_PLAN_NAMES_FILE}" "${PLAN_FILE}" "${UPDATE_STDERR_FILE}"
+
+- name: DELETE
+  count: 1
+  vars:
+  - name: id
+    required: true
+  - name: plan_id
+    required: true
+    allowed_regex: regex("^ocid1[.]drplan[.]oc1[.][a-z0-9]+[.][a-z0-9]+$")
+  - name: region
+    required: true
+    allowed_value: ["us-ashburn-1", "us-phoenix-1"]
+  - name: user_defined_groups
+    required: true
+    allowed_regex: regex("^[[][{].*[}][]]$")
+  - name: plan_group_order
+    required: true
+    allowed_regex: regex("^[[][{].*(\"group_name\".*\"insert_after\"|\"insert_after\".*\"group_name\").*[}][]]$")
+  cmds:
+  - |
+    set -euo pipefail
+
+    cp config ~/.oci/
+    cp key.pem ~/.oci/oci_api_key.pem
+
+    ID="{{.Vars.id}}"
+    REGION="{{.Vars.region}}"
+    PLAN_FILE="delete_${ID}.json"
+    PLAN_GROUPS_FILE="delete_plan_groups${ID}.json"
+    USER_DEFINED_PLANS_FILE="delete_user_defined_plans${ID}.json"
+    DELETE_STDERR_FILE="delete_stderr${ID}.log"
+
+    printf '%s\n' '{{.Vars.user_defined_groups}}' | jq . > "${USER_DEFINED_PLANS_FILE}"
+
+    set +e
+    current_json="$(oci disaster-recovery dr-plan get --dr-plan-id "${ID}" --region "${REGION}" --output json 2>&1)"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      if echo "$current_json" | grep -qi "NotAuthorizedOrNotFound\|404\|Not Found"; then
+        jq -n --arg id "${ID}" '{id: $id, output: {deleted: true}}'
+        rm -rf "${USER_DEFINED_PLANS_FILE}"
+        exit 0
+      fi
+      echo "$current_json" >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}"
+      exit $rc
+    fi
+
+    if ! echo "$current_json" | jq empty >/dev/null 2>&1; then
+      echo "$current_json" >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}"
+      exit 1
+    fi
+
+    plan_state=$(echo "$current_json" | jq -r '.data."lifecycle-state" // empty')
+    if [ "${plan_state}" != "ACTIVE" ]; then
+      echo "DR plan ${ID} lifecycle-state is ${plan_state} ; DELETE is allowed only when lifecycle-state is ACTIVE." >&2
+      rm -rf "${USER_DEFINED_PLANS_FILE}"
+      exit 1
+    fi
+
+    printf '%s\n' "$current_json" > "${PLAN_FILE}"
+
+    jq \
+      --slurpfile user_defined_plans "${USER_DEFINED_PLANS_FILE}" \
+      '
+        ($user_defined_plans[0] | map(."display-name")) as $configured_names
+        | .data."plan-groups" |= map(select(."display-name" as $name | ($configured_names | index($name) | not)))
+        | .data."plan-groups"
+      ' "${PLAN_FILE}" > "${PLAN_GROUPS_FILE}"
+
+    cmd=(
+      oci disaster-recovery dr-plan update
+      --dr-plan-id "${ID}"
+      --region "${REGION}"
+      --plan-groups "file://${PLAN_GROUPS_FILE}"
+      --force
+      --wait-for-state SUCCEEDED
+      --wait-for-state FAILED
+      --wait-for-state CANCELED
+      --max-wait-seconds 1200
+      --output json
+    )
+
+    set +e
+    deleted_json="$(${cmd[@]} 2>"${DELETE_STDERR_FILE}")"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      cat "${DELETE_STDERR_FILE}" >&2
+      echo "$deleted_json" >&2
+      exit $rc
+    fi
+
+    if ! echo "$deleted_json" | jq empty >/dev/null 2>&1; then
+      cat "${DELETE_STDERR_FILE}" >&2
+      echo "$deleted_json" >&2
+      exit 1
+    fi
+
+    delete_status=$(echo "$deleted_json" | jq -r '.data.status // .data."lifecycle-state" // empty')
+    if [ "${delete_status}" = "FAILED" ] || [ "${delete_status}" = "CANCELED" ] || [ "${delete_status}" = "NEEDS_ATTENTION" ]; then
+      echo "$deleted_json" >&2
+      exit 1
+    fi
+
+    set +e
+    read_json="$(oci disaster-recovery dr-plan get --dr-plan-id "${ID}" --region "${REGION}" --output json 2>&1)"
+    rc=$?
+    set -e
+
+    if [ $rc -ne 0 ]; then
+      echo "$read_json" >&2
+      exit $rc
+    fi
+
+    remaining_plan_names=$(echo "$read_json" | jq -r \
+      --slurpfile user_defined_plans "${USER_DEFINED_PLANS_FILE}" \
+      '
+        ($user_defined_plans[0] | map(."display-name")) as $configured_names
+        | .data."plan-groups"[]."display-name" as $name
+        | select($configured_names | index($name))
+        | $name
+      ')
+
+    if [ -n "${remaining_plan_names}" ]; then
+      echo "DR plan delete verification failed. User-defined plan group(s) still present:" >&2
+      echo "${remaining_plan_names}" >&2
+      exit 1
+    fi
+
+    rm -rf "${USER_DEFINED_PLANS_FILE}" "${PLAN_GROUPS_FILE}" "${PLAN_FILE}" "${DELETE_STDERR_FILE}"
+
+- name: RECREATE_ON
+  count: 1
+  cmds:
+  - |
+    jq -n '["plan_id", "region"]'
